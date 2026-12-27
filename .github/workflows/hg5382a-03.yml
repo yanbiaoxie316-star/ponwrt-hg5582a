@@ -1,0 +1,196 @@
+name: HG5382A LEDE 03 GPON guarded lab
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hg5382a-03-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  assemble:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Pin LEDE and matching feeds, patch bundled PON drivers
+        run: |
+          mkdir out
+          git init -q src
+          git -C src fetch --depth 1 https://github.com/coolsnowwolf/lede.git acbe5e7b35e476e5efc4e3d4a4783e69b16e9cbc
+          git -C src checkout --detach FETCH_HEAD
+          cd src
+          grep -q 'define Device/fiberhome_hg5382a$' target/linux/airoha/image/an7581.mk
+          grep -q '"gpon"' target/linux/airoha/dts/an7581.dtsi
+          mkdir -p feeds
+          cat > ../out/feeds.lock <<'LOCK'
+          src-git packages https://github.com/coolsnowwolf/packages.git^5329ac8f76e6aae89044fe7aad7b200c655e4bdd
+          src-git luci https://github.com/coolsnowwolf/luci.git^25d65bb816c24bd4be0dc2e7a082e1ab1e52f664
+          src-git routing https://github.com/coolsnowwolf/routing.git^2d0f967bd6bd95d4c0d3c330e4713e79d75b4c54
+          src-git telephony https://github.com/coolsnowwolf/telephony.git^d3bcb153813b1ff34b3dd0f1bf0dc913984f2921
+          LOCK
+          while read -r kind feed spec; do
+            url=${spec%^*}
+            rev=${spec##*^}
+            dir="$PWD/feeds/$feed"
+            git init -q "$dir"
+            git -C "$dir" fetch --depth 1 "$url" "$rev"
+            git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+            echo "src-git $feed $url" >> feeds.conf
+          done < ../out/feeds.lock
+          git rev-parse HEAD > ../out/lede.commit
+          cd feeds/packages/pon
+          python3 - <<'PATCH'
+          from pathlib import Path
+          def edit(path,old,new,count=1):
+              p=Path(path)
+              s=p.read_text(encoding='utf8')
+              assert s.count(old)==count, (path,old)
+              p.write_text(s.replace(old,new),encoding='utf8',newline='\n')
+          g='airoha-xpon/src/airoha-xpon-gpon.c'
+          b='airoha-pon-frontends/src/airoha-paged-bosa-'
+          main=b+'main.c'
+          edit(g,'!of_machine_is_compatible("gemtek,xg2010g-chainloader") ||','(!of_machine_is_compatible("gemtek,xg2010g-chainloader") &&\n\t     !of_machine_is_compatible("fiberhome,hg5382a")) ||')
+          edit(b+'gn28l95.c','\t.supported_modes =\n','\t.supported_modes =\n\t\tAIROHA_PON_FRONTEND_MODE_BIT(AIROHA_PON_FRONTEND_MODE_GPON) |\n')
+          edit(b[:-1]+'.h','bool prepared;', 'bool prepared;\n\tbool gpon_mode;')
+          edit(main,'#include <linux/module.h>',r'''#include <linux/module.h>
+
+          /* No positive optical identification is available from the GN28L95 ID.
+           * Lab qualification is independent of calibration and receiver lock.
+           * Default false. Immutable after module load. */
+          static bool gpon_optics_qualified;
+          module_param(gpon_optics_qualified, bool, 0444);
+          MODULE_PARM_DESC(gpon_optics_qualified, "HG5382A-03: requires independently qualified GPON optics");''')
+          edit(main,'if (!ret && bosa->calibration)','bosa->gpon_mode = mode == AIROHA_PON_FRONTEND_MODE_GPON;\n\tif (!ret && bosa->calibration)')
+          edit(main,'if (enable && !bosa->prepared) {',r'''if (enable && bosa->gpon_mode &&
+          	    (!gpon_optics_qualified || !bosa->calibration ||
+          	     bosa->calibration_id != bosa->chip->calibration_id ||
+          	     bosa->calibration_state != AIROHA_PON_FRONTEND_CALIBRATION_READY)) {
+          		gpiod_set_value_cansleep(bosa->tx_disable, 1);
+          		bosa->tx_enabled = false;
+          		bosa_soft_disable(bosa, true);
+          		dev_warn_once(&bosa->client->dev, "HG5382A-03 GPON TX held: optics or calibration unqualified\n");
+          		ret = -EPERM;
+          		goto out;
+          	}
+          	if (enable && !bosa->prepared) {''')
+          edit(g,'airoha_pon_frontend_set_tx_enable(xpon->frontend, true)','hg03_request_gpon_tx(xpon)',2)
+          anchor='static int gpon_overhead('
+          edit(g,anchor,r'''static int hg03_request_gpon_tx(struct airoha_xpon *xpon)
+          {
+          	if (READ_ONCE(xpon->stopping) || !xpon->mac_initialized ||
+          	    !xpon->identity.active_identity.serial_configured ||
+          	    airoha_xpon_gpon_los(xpon) || !airoha_xpon_gpon_synced(xpon))
+          		return -EAGAIN;
+          	return airoha_pon_frontend_set_tx_enable(xpon->frontend, true);
+          }
+
+          '''+anchor)
+          sync='bool sync = airoha_xpon_gpon_synced(xpon);'
+          edit(g,sync,sync+r'''
+
+          	if (sync)
+          		dev_info_once(xpon->dev, "HG5382A-03 GPON downlink sync observed\n");''')
+          source=Path(g).read_text(encoding='utf8')
+          assert source.count('hg03_request_gpon_tx(xpon)')==2
+          assert 'GPON_O5_OPERATION' in source and 'ploam_handle_downstream' in source
+          PATCH
+          git diff --check
+          git diff --relative > ../../../../out/03-gpon.patch
+          cd ../../..
+          ./scripts/feeds update -i -a
+          test -s feeds/packages/pon/airoha-xpon/src/airoha-xpon-gpon.c
+          grep -q 'airoha-xpon-gpon.o' feeds/packages/pon/airoha-xpon/src/Makefile
+          echo '03 GPON lab build. Hardware qualification required. GPON TX disabled by default. Not validated for service. Do not flash.' > ../out/NOTICE.txt
+          cp feeds/packages/pon/airoha-pon-frontends/src/airoha-paged-bosa-gn28l95.c ../out/
+      - name: Build isolated HG5382A image on manual request
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools python3-pyelftools python3-dev rsync swig unzip zlib1g-dev file wget libelf-dev libtool libgmp-dev libmpfr-dev libmpc-dev libfuse-dev device-tree-compiler qemu-utils libglib2.0-dev
+          cd src
+          ./scripts/feeds install -a
+          cat > .config <<'CFG'
+          CONFIG_TARGET_airoha=y
+          CONFIG_TARGET_airoha_an7581=y
+          CONFIG_TARGET_airoha_an7581_DEVICE_fiberhome_hg5382a=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_PACKAGE_kmod-airoha-xpon=y
+          CONFIG_PACKAGE_kmod-airoha-paged-bosa=y
+          CONFIG_PACKAGE_airoha-ponctl=y
+          CONFIG_PACKAGE_airoha-pond=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-pon=y
+          CONFIG_PACKAGE_kmod-8021q=y
+          CONFIG_PACKAGE_ip-full=y
+          # CONFIG_PACKAGE_luci-app-ssr-plus is not set
+          CFG
+          mkdir -p files/etc/config
+          cat > files/etc/config/pon <<'ENDCFG'
+          config xpon 'line0'
+          	option device 'pon0'
+          	option mode 'gpon'
+          	# Accepts 16 raw hex digits or VEND followed by 8 hex digits.
+          	option serial_number ''
+          	# GPON uses a provider-issued registration value, up to ten bytes.
+          	option registration_id ''
+
+          config omci 'line0_omci'
+          	option line 'line0'
+          	option device 'omci0'
+          	option omcc_version '0xb0'
+          	option disable_enhanced_security '0'
+
+          	option vendor_id ''
+          	option equipment_id ''
+          	option hardware_version ''
+          	option software_version ''
+          	option operator_id ''
+          	option loid ''
+          	option loid_password ''
+
+          config oam 'line0_oam'
+          	option line 'line0'
+          	option device 'oam0'
+          	# ieee selects 802.3ah; ctc enables CTC extensions.
+          	option operator 'ctc'
+          	option ctc_oui '111111'
+          	option ctc_versions '21 30'
+
+          	option vendor_id ''
+          	option model ''
+          	option equipment_id ''
+          	option hardware_version ''
+          	option software_version ''
+          	option firmware_version ''
+          	# 8-byte wire-order value encoded as 16 hex digits.
+          	option chipset_id ''
+          	option loid ''
+          	option loid_password ''
+          	option ge_ports '1'
+          ENDCFG
+          cp files/etc/config/pon ../out/pon.uci
+          cp ../out/NOTICE.txt files/etc/HG5382A-03-LAB
+          make defconfig
+          cp .config ../out/kernel-build-selection.txt
+          for key in TARGET_airoha_an7581_DEVICE_fiberhome_hg5382a PACKAGE_kmod-airoha-xpon PACKAGE_kmod-airoha-paged-bosa PACKAGE_luci-app-pon; do
+            grep -Fx "CONFIG_$key=y" .config
+          done
+          make download -j8
+          make -j"$(nproc)" || make -j1 V=s
+          test -n "$(find build_dir -name airoha-xpon-gpon.o -size +0c -print -quit)"
+          test ! -e files/etc/config/network
+          cp bin/targets/airoha/an7581/*hg5382a*squashfs-sysupgrade.itb ../out/
+          cp bin/targets/airoha/an7581/*.manifest ../out/
+          cd ../out
+          mv *hg5382a*squashfs-sysupgrade.itb HG5382A-03-LAB-sysupgrade.itb
+          sha256sum *.itb > SHA256SUMS
+      - name: Archive source revisions and any completed experimental build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HG5382A-03-LAB-${{ github.event_name }}-${{ github.run_number }}
+          path: out/
+          retention-days: 14
